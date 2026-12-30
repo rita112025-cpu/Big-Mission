@@ -434,6 +434,20 @@ def edit_task(task_id: str, payload: TaskIn):
                   (*fields.values(), task_id))
     return task_out(read_task(task_id))
 
+class EnabledIn(BaseModel):
+    enabled: bool
+
+@app.patch("/api/tasks/{task_id}/enabled")
+def set_enabled(task_id: str, payload: EnabledIn):
+    row = read_task(task_id)
+    with conn() as c:
+        if payload.enabled:
+            next_at = iso(calculate_next(row["schedule_kind"], row["schedule_value"], now()))
+            c.execute("UPDATE tasks SET enabled=1,next_at=? WHERE id=?", (next_at, task_id))
+        else:
+            c.execute("UPDATE tasks SET enabled=0 WHERE id=?", (task_id,))
+    return task_out(read_task(task_id))
+
 @app.post("/api/tasks/{task_id}/copy", status_code=201)
 def copy_task(task_id: str):
     row = read_task(task_id)
