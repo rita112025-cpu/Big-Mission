@@ -34,7 +34,8 @@ $env:PYTHONPATH='backend'
 - 類型：Python (`.py`)、PowerShell (`.ps1`)、BAT/CMD、HTTP GET。HTTP 的 `env` 欄位用作請求標頭；HTTP 目前只支援 GET，參數不參與 HTTP 請求。
 - 腳本路徑必須存在。參數使用 JSON 字串陣列，例如 `["--dry-run","true"]`；不經 shell 插入。BAT 經 `cmd.exe /d /c`，**其參數仍受 cmd 特殊字元解析影響**，勿執行不可信輸入。
 - 排程：`none` 無排程；`once` ISO 8601（無時區視為台北）；`interval` 秒數（至少 10）；`cron` 5 欄 cron。Cron 以 Asia/Taipei 評估。
-- **錯過排程**：重啟後已到期的任務最多執行一次；間隔排程跳過其餘錯過的 tick，從當下重新計算；一次性排程執行後停用。重疊或並行上限時跳過，不排入待執行佇列。
+- **錯過排程**：重啟後已到期的任務最多執行一次；間隔排程跳過其餘錯過的 tick，從當下重新計算；一次性排程執行後停用。重疊或並行上限時跳過並在執行歷史記一筆 `skipped`；一次性排程不停用，可執行時補跑一次。
+- **本機請求限制**：Host 只接受 `127.0.0.1`／`localhost` 加服務實際監聽的連接埠；新增、修改、執行等請求必須帶同源的 `Origin`（自行寫腳本呼叫 API 時要加上），建立與編輯需 `Content-Type: application/json`。腳本路徑與工作目錄不接受 UNC 網路路徑。
 - 每個任務預設不可重疊；全域並行數 `MISSION_CONCURRENCY` 預設 2。
 - 在 Windows 上以 taskkill /T /F 終止子程序樹；Linux 使用程序群組。因 OS 與程序逃逸特性，不能保證終止所有自行脫離程序群組的後代。
 - 程序輸出要求 UTF-8；Python 自動設 `PYTHONIOENCODING=utf-8`。其他執行檔若輸出 CP950 可能有替代字元，請在腳本內設 UTF-8。
