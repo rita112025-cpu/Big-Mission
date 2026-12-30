@@ -10,6 +10,11 @@ os.environ["MISSION_DATA"] = tempfile.mkdtemp()
 sys.path.insert(0,str(ROOT/"backend"))
 import app as service
 
+def client():
+    # Behave like the bundled web page: local Host and matching Origin.
+    base="http://127.0.0.1:8000"
+    return TestClient(service.app,base_url=base,headers={"Origin":base})
+
 def task(script, **extra):
     return dict(name=script,kind="python",target=str(ROOT/"examples"/script),
                 cwd=str(ROOT),args=[],env={},timeout=5,retries=0,
@@ -24,7 +29,7 @@ def wait(client, run_id):
     raise AssertionError("Execution did not finish")
 
 def test_success_failure_timeout_overlap_cancel_and_recovery():
-    with TestClient(service.app) as c:
+    with client() as c:
         good=c.post("/api/tasks",json=task("success.py"))
         assert good.status_code==201
         rid=c.post("/api/tasks/"+good.json()["id"]+"/run").json()["run_id"]
@@ -49,7 +54,7 @@ def test_success_failure_timeout_overlap_cancel_and_recovery():
     with service.conn() as db:
         db.execute("INSERT INTO runs(id,task_id,task_name,state,started_at,log_path) VALUES(?,?,?,?,?,?)",
                    ("orphan","x","orphan","running",service.iso(service.now()),"none"))
-    with TestClient(service.app) as c:
+    with client() as c:
         assert c.get("/api/runs/orphan").json()["state"]=="interrupted"
 
 def test_schedule():

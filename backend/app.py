@@ -3,6 +3,7 @@ import asyncio
 import codecs
 import json
 import os
+import re
 import shutil
 import signal
 import sqlite3
@@ -17,8 +18,8 @@ from zoneinfo import ZoneInfo
 
 import httpx
 from croniter import croniter
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -107,7 +108,16 @@ def calculate_next(kind, value, anchor=None):
         return croniter(value, anchor.astimezone(TZ)).get_next(datetime).astimezone(timezone.utc)
     raise ValueError("Unsupported schedule")
 
+def is_network_path(value):
+    # UNC and device paths (\\host\share, //host/share, \\?\UNC\...); checked before touching the file system.
+    return value.strip().replace("/", "\\").startswith("\\\\")
+
+def reject_network_paths(kind, target, cwd):
+    if (kind != "http" and is_network_path(target)) or (cwd and is_network_path(cwd)):
+        raise ValueError("不接受網路路徑（\\\\主機\\分享）")
+
 def validate_task(t):
+    reject_network_paths(t.kind, t.target, t.cwd)
     if t.kind != "http":
         p = Path(t.target).expanduser()
         if not p.is_file():
@@ -191,6 +201,7 @@ async def execute(run_id, row):
                 final = ("cancelled", None, "Cancelled by user")
                 break
             try:
+                reject_network_paths(row["kind"], row["target"], row["cwd"])
                 if row["kind"] == "http":
                     async with httpx.AsyncClient(timeout=row["timeout"], follow_redirects=False, trust_env=False) as client:
                         response = await client.get(row["target"], headers=json.loads(row["env"]))
@@ -265,13 +276,20 @@ def start_run(row):
     tid = row["id"]
     if tid in pending or any(x["task_id"] == tid for x in running.values()):
         raise HTTPException(409, "Task already running or queued")
-    if len(pending) + len(running) >= MAX_ACTIVE:
+    # A task stays in pending until it finishes, including while it is running.
+    # Count each task once even when it appears in both pending and running.
+    active = set(pending) | {x["task_id"] for x in running.values()}
+    if len(active) >= MAX_ACTIVE:
         raise HTTPException(429, "Global concurrency limit reached")
     run_id = str(uuid.uuid4())
     pending.add(tid)
-    with conn() as c:
-        c.execute("INSERT INTO runs(id,task_id,task_name,state,started_at,log_path) VALUES(?,?,?,?,?,?)",
-                  (run_id, tid, row["name"], "queued", iso(now()), str(log_file(run_id))))
+    try:
+        with conn() as c:
+            c.execute("INSERT INTO runs(id,task_id,task_name,state,started_at,log_path) VALUES(?,?,?,?,?,?)",
+                      (run_id, tid, row["name"], "queued", iso(now()), str(log_file(run_id))))
+    except BaseException:
+        pending.discard(tid)
+        raise
     async def wrapper():
         try:
             await execute(run_id, row)
@@ -282,6 +300,21 @@ def start_run(row):
     t.add_done_callback(runner_tasks.discard)
     return run_id
 
+SKIP_REASONS = {409: "上一次執行中或排隊中", 429: "同時執行數已達上限"}
+
+def record_skip(row, status):
+    # A blocked "once" task is retried every tick, so record each scheduled time only once.
+    run_id, at = str(uuid.uuid4()), iso(now())
+    with conn() as c:
+        if row["schedule_kind"] == "once" and c.execute(
+                "SELECT 1 FROM runs WHERE task_id=? AND state='skipped' AND started_at>=?",
+                (row["id"], row["next_at"])).fetchone():
+            return
+        c.execute("INSERT INTO runs(id,task_id,task_name,state,started_at,ended_at,reason,log_path) "
+                  "VALUES(?,?,?,?,?,?,?,?)",
+                  (run_id, row["id"], row["name"], "skipped", at, at,
+                   "排程略過：" + SKIP_REASONS[status], str(log_file(run_id))))
+
 async def scheduler():
     while not stop_event.is_set():
         at = now()
@@ -290,19 +323,23 @@ async def scheduler():
                             (iso(at),)).fetchall()
             for row in due:
                 # Misfires: at most one run on restart; skip missed interval ticks.
+                if row["schedule_kind"] == "once":
+                    continue  # stays due until it has actually started
                 try:
                     nxt = calculate_next(row["schedule_kind"], row["schedule_value"], at)
                 except Exception:
                     nxt = None
-                if row["schedule_kind"] == "once":
-                    c.execute("UPDATE tasks SET next_at=NULL, enabled=0 WHERE id=?", (row["id"],))
-                else:
-                    c.execute("UPDATE tasks SET next_at=? WHERE id=?", (iso(nxt), row["id"]))
+                c.execute("UPDATE tasks SET next_at=? WHERE id=?", (iso(nxt), row["id"]))
         for row in due:
             try:
                 start_run(row)
-            except HTTPException:
-                pass
+            except HTTPException as exc:
+                record_skip(row, exc.status_code)
+                continue
+            if row["schedule_kind"] == "once":
+                with conn() as c:
+                    c.execute("UPDATE tasks SET next_at=NULL, enabled=0 WHERE id=? AND next_at=?",
+                              (row["id"], row["next_at"]))
         cutoff = iso(at - timedelta(days=RETENTION_DAYS))
         with conn() as c:
             old = c.execute("SELECT id,log_path FROM runs WHERE ended_at IS NOT NULL AND ended_at<?",
@@ -333,6 +370,33 @@ async def lifespan(app):
         await asyncio.gather(*runner_tasks, return_exceptions=True)
 
 app = FastAPI(title="Big Mission", lifespan=lifespan)
+
+LOCAL_NAMES = ("127.0.0.1", "localhost")
+TASK_BODY_PATHS = re.compile(r"/api/tasks(/[^/]+)?/?")
+
+def refusal(request: Request):
+    """Return (status, message) when a request must not reach the API, else None."""
+    host = request.headers.get("host", "").lower()
+    port = (request.scope.get("server") or (None, None))[1]
+    allowed = {f"{name}:{port}" for name in LOCAL_NAMES} | (set(LOCAL_NAMES) if port == 80 else set())
+    if host not in allowed:
+        return 403, "Host not allowed"
+    if request.method in ("GET", "HEAD"):
+        return None
+    if request.headers.get("origin", "").lower() != "http://" + host:
+        return 403, "Origin not allowed"
+    takes_task = request.method in ("POST", "PUT", "PATCH") and TASK_BODY_PATHS.fullmatch(request.url.path)
+    has_body = request.headers.get("content-length", "0") != "0" or "transfer-encoding" in request.headers
+    media_type = request.headers.get("content-type", "").split(";")[0].strip().lower()
+    if (takes_task or has_body) and media_type != "application/json":
+        return 415, "Content-Type must be application/json"
+    return None
+
+@app.middleware("http")
+async def local_requests_only(request: Request, call_next):
+    if refused := refusal(request):
+        return JSONResponse({"detail": refused[1]}, status_code=refused[0])
+    return await call_next(request)
 
 @app.get("/api/tasks")
 def tasks():
